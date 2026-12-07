@@ -31,6 +31,7 @@ local view_span = 16.0
 local view_t0   = reaper.GetCursorPosition() - view_span / 2
 local drag      = nil
 local pan       = nil
+local cursor_drag = false
 local forced_track = nil
 local status    = "左键拖小节线  |  滚轮缩放  |  中键/右键平移  |  T 换轨  |  M 模式  |  D 停靠  |  ESC 关闭"
 local diag      = ""
@@ -78,28 +79,38 @@ local function measure_at(t)
 end
 
 local function snap_time(t)
-  local a, b = reaper.SnapToGrid(proj, t)
-  local snapped = t
-  if type(a) == "number" then snapped = a end
-  if type(b) == "number" then snapped = b end
+  local best, bestd = nil, 1e9
 
-  -- SnapToGrid 不一定覆盖 marker，这里再按像素阈值吸一次
+  -- 1) 按项目 Grid 的精确 division 吸附（不用 SnapToGrid 的“可见网格”）
+  local _, grid_div = reaper.GetSetProjectGrid(proj, false)
+  if grid_div and grid_div > 0 then
+    local ok, qn = pcall(reaper.TimeMap2_timeToQN, proj, t)
+    if ok and type(qn) == "number" then
+      local sq = math.floor(qn / grid_div + 0.5) * grid_div
+      local ok2, tt = pcall(reaper.TimeMap2_QNToTime, proj, sq)
+      if ok2 and type(tt) == "number" then
+        local d = math.abs(tt - t)
+        if d < bestd then best, bestd = tt, d end
+      end
+    end
+  end
+
+  -- 2) 项目 marker（9px 阈值内）
   local n = 0
   local ca, cb, cc = reaper.CountProjectMarkers(proj)
   if type(ca) == "number" then n = ca end
   if type(cb) == "number" and type(cc) == "number" then n = math.max(n, cb + cc) end
 
   local tol = HIT_PX / math.max(80, W - PAD * 2) * view_span
-  local best, bestd = nil, tol
   for i = 0, n - 1 do
     local ret, isrgn, pos = reaper.EnumProjectMarkers3(proj, i)
     if ret and type(pos) == "number" then
       local d = math.abs(pos - t)
-      if d <= bestd then best, bestd = pos, d end
+      if d <= tol and d < bestd then best, bestd = pos, d end
     end
   end
-  if best then snapped = best end
-  return snapped
+
+  return best or t
 end
 
 local function tempo_markers()
@@ -187,7 +198,7 @@ end
 
 -- 吸附到当前显示轨道 MIDI 音符的头 / 尾
 local function snap_to_notes(t)
-  local tol = HIT_PX / math.max(80, W - PAD * 2) * view_span
+  local tol = 14 / math.max(80, W - PAD * 2) * view_span
   local best, bestd = nil, tol
   local tr = display_track()
   if not tr then return nil end
@@ -377,6 +388,18 @@ local function begin_drag(m)
   local P      = qn_old - qn_m
   local is_marker = (P <= 1e-6)
 
+  -- 记录被拖小节之后所有 tempo marker 的拍位（QN），
+  -- 拖动时按拍位重新定位，避免中间小节被挤压
+  local after = {}
+  for _, tm in ipairs(tempo_markers()) do
+    if tm.pos > T_old + 1e-6 then
+      after[#after + 1] = {
+        qn = reaper.TimeMap2_timeToQN(proj, tm.pos),
+        bpm = tm.bpm, num = tm.num, den = tm.den,
+      }
+    end
+  end
+
   reaper.Undo_BeginBlock()
   if not is_marker then
     reaper.SetTempoTimeSigMarker(proj, -1, T_old, -1, -1, bpm_m, num, den, false)
@@ -387,6 +410,7 @@ local function begin_drag(m)
     num = num, den = den, P = P, is_marker = is_marker,
     anchor_pos = is_marker and nil or T_old,
     target = T_old,
+    after = after,
   }
   status = string.format("拖动第 %d 小节线   原速 %.3f", m, bpm_m)
   reaper.UpdateTimeline()
@@ -432,6 +456,24 @@ local function apply_drag(target)
   end
   d.anchor_pos = target
   d.target = target
+
+  -- 把被拖小节之后的 tempo marker 按原拍位重新定位，避免中间小节挤压
+  if d.after and #d.after > 0 then
+    -- 先删掉 T_old 之后的 marker
+    for i = reaper.CountTempoTimeSigMarkers(proj) - 1, 0, -1 do
+      local ret, pos = reaper.GetTempoTimeSigMarker(proj, i)
+      if ret and pos > d.T_old + 1e-6 then
+        reaper.DeleteTempoTimeSigMarker(proj, i)
+      end
+    end
+    -- 再按原拍位（QN）从前往后重建
+    for _, tm in ipairs(d.after) do
+      local np = reaper.TimeMap2_QNToTime(proj, tm.qn)
+      reaper.SetTempoTimeSigMarker(proj, -1, np, -1, -1,
+        tm.bpm, tm.num, tm.den, false)
+    end
+  end
+
   status = string.format("第 %d 小节 → %.3fs   前段 %.3f BPM", d.m, target, new_bpm)
   restore_pins()
   reaper.UpdateTimeline()
@@ -547,6 +589,66 @@ local function draw_midi_notes(notes, y0, h)
   end
 end
 
+-- 音频波形：批量采样后按像素列聚合 min/max
+-- 音频波形：按 "take + 视图" 缓存，只在视图/轨道变化时重新采样
+local wave_cache = { key = "", data = {}, x_start = 0 }
+
+local function draw_audio_wave(take, item_pos, item_len, y0, h)
+  local key = string.format("%s|%.4f|%.4f|%d|%d|%d",
+    tostring(take), view_t0, view_span, W, math.floor(y0), math.floor(h))
+
+  if wave_cache.key ~= key then
+    local t_start = math.max(item_pos, view_t0)
+    local t_end = math.min(item_pos + item_len, view_t0 + view_span)
+    local dur = t_end - t_start
+
+    local data, x_start = {}, 0
+    if dur > 0 then
+      x_start = t2x(t_start)
+      local x_end = t2x(t_end)
+      local px_w = math.max(1, math.floor(x_end - x_start))
+
+      -- 注意：GetAudioAccessorSamples 的 samplerate 必须是整数
+      local out_rate = math.floor(math.max(50, math.min(2000, px_w * 2 / dur)))
+      local n = math.max(2, math.floor(dur * out_rate))
+
+      local accessor = reaper.CreateTakeAudioAccessor(take)
+      if accessor then
+        local buf = reaper.new_array(n)
+        local ok = reaper.GetAudioAccessorSamples(accessor, out_rate, 1, t_start, n, buf)
+        reaper.DestroyAudioAccessor(accessor)
+
+        if ok then
+          local cols = math.min(px_w, n)
+          for c = 0, cols - 1 do
+            local i0 = math.floor(c / cols * n)
+            local i1 = math.max(i0 + 1, math.floor((c + 1) / cols * n))
+            local mn, mx = 0, 0
+            for i = i0, math.min(i1 - 1, n - 1) do
+              local v = buf[i + 1] or 0
+              if v < mn then mn = v end
+              if v > mx then mx = v end
+            end
+            data[#data + 1] = { math.max(-1, mn), math.min(1, mx) }
+          end
+        end
+      end
+    end
+
+    wave_cache = { key = key, data = data, x_start = x_start }
+  end
+
+  local midy = y0 + h / 2
+  local half = h / 2 - 2
+  gfx.set(0.45, 0.72, 0.95, 0.9)
+  for c, v in ipairs(wave_cache.data) do
+    local x = wave_cache.x_start + c - 1
+    if x >= PAD and x <= W - PAD then
+      gfx.line(x, midy - v[2] * half, x, midy - v[1] * half)
+    end
+  end
+end
+
 local function draw_items(track, y0, h)
   if not track then return end
   local n = reaper.CountTrackMediaItems(track)
@@ -569,6 +671,8 @@ local function draw_items(track, y0, h)
       if take then
         if reaper.TakeIsMIDI(take) then
           draw_midi_notes(get_midi_notes(take), y0 + 14, math.max(10, h - 16))
+        else
+          draw_audio_wave(take, pos, len, y0 + 14, math.max(10, h - 16))
         end
         local _, nm = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
         if nm == "" then
@@ -586,6 +690,52 @@ local function draw_items(track, y0, h)
   end
 end
 
+-- 当前视图的网格竖线（跟随 REAPER 项目 Grid）
+local function draw_grid_lines(y0, h)
+  local _, grid_div = reaper.GetSetProjectGrid(proj, false)
+  if not grid_div or grid_div <= 0 then grid_div = 1 end
+  local ok1, qn0 = pcall(reaper.TimeMap2_timeToQN, proj, view_t0)
+  local ok2, qn1 = pcall(reaper.TimeMap2_timeToQN, proj, view_t0 + view_span)
+  if not (ok1 and ok2) or type(qn0) ~= "number" or type(qn1) ~= "number" then
+    return
+  end
+
+  local step = grid_div
+  local qn_span = math.abs(qn1 - qn0)
+  while step > 0 and qn_span / step > 300 do step = step * 2 end
+
+  gfx.set(0.19, 0.20, 0.24, 1)
+  local qn = math.floor(qn0 / step) * step
+  local last_x = -1e9
+  while qn <= qn1 do
+    local okq, tt = pcall(reaper.TimeMap2_QNToTime, proj, qn)
+    if okq and type(tt) == "number" then
+      local x = t2x(tt)
+      if x >= PAD and x <= W - PAD and x - last_x >= 3 then
+        gfx.line(x, y0, x, y0 + h)
+        last_x = x
+      end
+    end
+    qn = qn + step
+  end
+end
+
+-- 小节线（只画线，不带文字），用于轨道区
+local function draw_measure_lines_only(y0, h)
+  local m0 = math.max(1, measure_at(view_t0) - 1)
+  local m1 = measure_at(view_t0 + view_span) + 2
+  gfx.set(0.35, 0.62, 0.95, 0.9)
+  for m = m0, m1 do
+    local t = measure_start(m)
+    if t and t > view_t0 - view_span and t < view_t0 + view_span * 2 then
+      local x = t2x(t)
+      if x >= PAD and x <= W - PAD then
+        gfx.line(x, y0, x, y0 + h)
+      end
+    end
+  end
+end
+
 local function draw_timeline()
   local y0 = TOP_BAR
   gfx.set(0.10, 0.11, 0.13, 1)
@@ -595,31 +745,7 @@ local function draw_timeline()
   local m1 = measure_at(view_t0 + view_span) + 2
 
   -- 网格线：跟随 REAPER 项目 Grid 设置（1/4、1/8、1/16…）
-  local _, grid_div = reaper.GetSetProjectGrid(proj, false)
-  if not grid_div or grid_div <= 0 then grid_div = 1 end
-  local ok1, qn0 = pcall(reaper.TimeMap2_timeToQN, proj, view_t0)
-  local ok2, qn1 = pcall(reaper.TimeMap2_timeToQN, proj, view_t0 + view_span)
-  if ok1 and ok2 and type(qn0) == "number" and type(qn1) == "number" then
-    local step = grid_div
-    local qn_span = math.abs(qn1 - qn0)
-    -- 缩得很小时自动降密度，避免几千条线
-    while step > 0 and qn_span / step > 300 do step = step * 2 end
-
-    gfx.set(0.19, 0.20, 0.24, 1)
-    local qn = math.floor(qn0 / step) * step
-    local last_x = -1e9
-    while qn <= qn1 do
-      local okq, tt = pcall(reaper.TimeMap2_QNToTime, proj, qn)
-      if okq and type(tt) == "number" then
-        local x = t2x(tt)
-        if x >= PAD and x <= W - PAD and x - last_x >= 3 then
-          gfx.line(x, y0, x, y0 + TIMELINE_H)
-          last_x = x
-        end
-      end
-      qn = qn + step
-    end
-  end
+  draw_grid_lines(y0, TIMELINE_H)
 
   draw_markers(y0, TIMELINE_H)
 
@@ -673,11 +799,57 @@ local function draw_track_row()
 
   draw_items(tr, y0 + 18, math.max(8, h - 22))
 
+  -- 网格线也延伸到轨道区
+  draw_grid_lines(y0, h)
+
+  -- 小节线也延伸到轨道区
+  draw_measure_lines_only(y0, h)
+
+  -- marker 竖线贯穿到轨道区
+  local mn = 0
+  local ca, cb, cc = reaper.CountProjectMarkers(proj)
+  if type(ca) == "number" then mn = ca end
+  if type(cb) == "number" and type(cc) == "number" then mn = math.max(mn, cb + cc) end
+  for i = 0, mn - 1 do
+    local ret, isrgn, pos = reaper.EnumProjectMarkers3(proj, i)
+    if ret and type(pos) == "number" then
+      local x = t2x(pos)
+      if x >= PAD and x <= W - PAD then
+        gfx.set(1.0, 0.62, 0.20, 0.85)
+        gfx.line(x, y0, x, y0 + h)
+      end
+    end
+  end
+
   gfx.set(0.35, 0.37, 0.42, 1)
   gfx.rect(PAD, y0, canvas_w(), h, false)
 end
 
 -- ---------------------------------------------------------------- loop
+
+-- 播放位置 + 编辑游标（编辑游标顶部带可拖把手）
+local function draw_cursors(y0, h)
+  -- 播放位置：青色，只显示
+  if (reaper.GetPlayState() & 1) ~= 0 then
+    local px = t2x(reaper.GetPlayPosition())
+    if px >= PAD and px <= W - PAD then
+      gfx.set(0.30, 1.0, 0.90, 0.9)
+      gfx.line(px, y0, px, y0 + h)
+    end
+  end
+
+  -- 编辑光标：黄色线 + 顶部把手（只有把手区能拖）
+  local x = t2x(reaper.GetCursorPosition())
+  if x >= PAD and x <= W - PAD then
+    gfx.set(1.0, 0.95, 0.30, 0.95)
+    gfx.line(x, y0, x, y0 + h)
+    gfx.set(1.0, 0.95, 0.30, 1)
+    gfx.line(x - 7, y0, x, y0 + 11)
+    gfx.line(x + 7, y0, x, y0 + 11)
+    gfx.line(x - 7, y0, x + 7, y0)
+  end
+  return x
+end
 
 local function find_line_at(mx)
   local best, bestd = nil, HIT_PX
@@ -722,6 +894,9 @@ local function main()
     mode = (mode == "note") and "audio" or "note"
     midi_cache = {}
   end
+  if char == 32 then -- 空格：播放 / 停止
+    reaper.Main_OnCommand(40044, 0)
+  end
 
   local mx, my = gfx.mouse_x, gfx.mouse_y
   local cap = gfx.mouse_cap
@@ -750,21 +925,37 @@ local function main()
 
   if (cap & 1) ~= 0 then
     if drag then
-      local tgt = snap_time(x2t(mx))
-      local nt = snap_to_notes(tgt)
-      if nt then tgt = nt end
+      local raw = x2t(mx)
+      local tgt = snap_time(raw)
+      local nt = snap_to_notes(raw)
+      if nt and math.abs(nt - raw) < math.abs(tgt - raw) then
+        tgt = nt
+      end
       apply_drag(tgt)
-    elseif in_canvas then
-      local m = find_line_at(mx)
-      if m then begin_drag(m) end
+    elseif cursor_drag then
+      local raw = x2t(mx)
+      local tgt = snap_time(raw)
+      local nt = snap_to_notes(raw)
+      if nt then tgt = nt end
+      reaper.SetEditCurPos(tgt, false, false)
+    else
+      local cx = t2x(reaper.GetCursorPosition())
+      if my >= TOP_BAR and my <= TOP_BAR + 14 and math.abs(mx - cx) <= 9 then
+        cursor_drag = true
+      elseif in_canvas then
+        local m = find_line_at(mx)
+        if m then begin_drag(m) end
+      end
     end
-  elseif drag then
-    end_drag(true)
+  else
+    if drag then end_drag(true) end
+    cursor_drag = false
   end
 
   draw_topbar()
   draw_timeline()
   draw_track_row()
+  draw_cursors(TOP_BAR, H - TOP_BAR - 4)
   gfx.update()
   reaper.defer(main)
 end
