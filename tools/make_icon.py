@@ -36,7 +36,11 @@ def draw_icon(size):
 
 for s in (30, 60, 120):
     draw_icon(s).save(os.path.join(ICON_DIR, f"GP_MeasureDrag_{s}.png"))
-draw_icon(60).save(os.path.join(ICON_DIR, "GP_MeasureDrag.png"))
+
+# REAPER toolbar icon sizes: standard 30, 150% -> 45, 200% -> 60
+draw_icon(30).save(os.path.join(ICON_DIR, "GP_MeasureDrag.png"))
+draw_icon(45).save(os.path.join(ICON_DIR, "GP_MeasureDrag_150.png"))
+draw_icon(60).save(os.path.join(ICON_DIR, "GP_MeasureDrag_200.png"))
 print("icons ok")
 
 # README screenshot
