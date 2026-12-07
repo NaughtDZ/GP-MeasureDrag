@@ -15,14 +15,17 @@ ACCENT  = (79, 142, 247, 255)
 ORANGE  = (255, 140, 43, 255)
 
 
-def draw_icon(size):
+def draw_icon(size, bright=1.0, active=False):
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     k = size / 64.0
 
+    bg = tuple(min(255, int(c * bright)) for c in BG[:3]) + (255,)
+    border = (255, 140, 43, 255) if active else BORDER
+
     d.rounded_rectangle(
         [1 * k, 1 * k, 63 * k, 63 * k],
-        radius=12 * k, fill=BG, outline=BORDER, width=max(1, int(2 * k)),
+        radius=12 * k, fill=bg, outline=border, width=max(1, int(2 * k)),
     )
     d.line([18 * k, 14 * k, 18 * k, 50 * k], fill=GRID, width=max(1, int(2 * k)))
     d.line([46 * k, 14 * k, 46 * k, 50 * k], fill=GRID, width=max(1, int(2 * k)))
@@ -34,13 +37,22 @@ def draw_icon(size):
     return img
 
 
-for s in (30, 60, 120):
-    draw_icon(s).save(os.path.join(ICON_DIR, f"GP_MeasureDrag_{s}.png"))
+def make_strip(size):
+    """REAPER toolbar icon = 3 states side by side: normal / hover / active."""
+    img = Image.new("RGBA", (size * 3, size), (0, 0, 0, 0))
+    img.paste(draw_icon(size, 1.0, False), (0, 0))
+    img.paste(draw_icon(size, 1.35, False), (size, 0))
+    img.paste(draw_icon(size, 1.6, True), (size * 2, 0))
+    return img
 
-# REAPER toolbar icon sizes: standard 30, 150% -> 45, 200% -> 60
-draw_icon(30).save(os.path.join(ICON_DIR, "GP_MeasureDrag.png"))
-draw_icon(45).save(os.path.join(ICON_DIR, "GP_MeasureDrag_150.png"))
-draw_icon(60).save(os.path.join(ICON_DIR, "GP_MeasureDrag_200.png"))
+
+# REAPER toolbar icon strips: 90x30, 150% -> 135x45, 200% -> 180x60
+make_strip(30).save(os.path.join(ICON_DIR, "GP_MeasureDrag.png"))
+make_strip(45).save(os.path.join(ICON_DIR, "GP_MeasureDrag_150.png"))
+make_strip(60).save(os.path.join(ICON_DIR, "GP_MeasureDrag_200.png"))
+
+# 单独图标（README / 预览用）
+draw_icon(60).save(os.path.join(ICON_DIR, "GP_MeasureDrag_preview.png"))
 print("icons ok")
 
 # README screenshot

@@ -8,7 +8,7 @@ from docx.shared import Cm, Inches, Pt, RGBColor
 
 ROOT = r"G:\Doc\Programing\GP_MeasureDrag"
 SCREEN = os.path.join(ROOT, "docs", "screenshot.png")
-ICON = os.path.join(ROOT, "icon", "GP_MeasureDrag.png")
+ICON = os.path.join(ROOT, "icon", "GP_MeasureDrag_preview.png")
 OUT = os.path.join(ROOT, "GP-MeasureDrag-Bilibili-Article.docx")
 
 CN_FONT = "微软雅黑"
