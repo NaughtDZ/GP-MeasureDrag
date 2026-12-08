@@ -14,12 +14,22 @@
 
 local proj = 0
 
+-- 布局（自上而下）：
+--   0 .. HANDLE_H              光标把手条（只放把手，不参与小节线命中）
+--   STATUS_Y .. TIMELINE_Y     状态栏
+--   TIMELINE_Y .. +TIMELINE_H  小节/拍时间轴
+--   TRACK_Y ..                 轨道区
+local HANDLE_H   = 24
 local TOP_BAR    = 28
 local TIMELINE_H = 108
 local TRACK_GAP  = 4
 local PAD        = 12
 local HIT_PX     = 9
 local EPS        = 1e-6
+
+local HANDLE_Y   = 0
+local STATUS_Y   = HANDLE_H
+local TIMELINE_Y = HANDLE_H + TOP_BAR
 
 gfx.init("GP-MeasureDrag", 980, 240, 0, 90, 90)
 gfx.setfont(1, "Arial", 20)
@@ -32,8 +42,9 @@ local view_t0   = reaper.GetCursorPosition() - view_span / 2
 local drag      = nil
 local pan       = nil
 local cursor_drag = false
+local follow_play = true   -- 播放时自动滚动（F 键切换）
 local forced_track = nil
-local status    = "左键拖小节线  |  滚轮缩放  |  中键/右键平移  |  T 换轨  |  M 模式  |  D 停靠  |  ESC 关闭"
+local status    = "左键拖小节线 | 滚轮缩放 | 中键/右键平移 | 空格播放 | T 换轨 | M 模式 | F 跟随 | D 停靠 | ESC 关闭"
 local diag      = ""
 -- 模式：
 --   "note"  = 对音符：音符秒位置钉死，拖小节线只动网格（给"扒带 MIDI 不带拍速"用）
@@ -501,11 +512,15 @@ end
 -- ---------------------------------------------------------------- draw
 
 local function draw_topbar()
+  -- 手柄条底色（比状态栏更深一点，视觉上和水时间轴分开）
+  gfx.set(0.11, 0.11, 0.13, 1)
+  gfx.rect(0, HANDLE_Y, W, HANDLE_H, true)
+
   gfx.set(0.16, 0.16, 0.19, 1)
-  gfx.rect(0, 0, W, TOP_BAR, true)
+  gfx.rect(0, STATUS_Y, W, TOP_BAR, true)
   gfx.set(0.85, 0.88, 0.95, 1)
   gfx.setfont(1, "Arial", 15)
-  gfx.x, gfx.y = PAD, 5
+  gfx.x, gfx.y = PAD, STATUS_Y + 5
   gfx.drawstr(string.format("ROOT %.3f BPM  |  %s  |  %s  |  %s",
     reaper.Master_GetTempo(),
     (mode == "note") and "模式A 对音符(钉住)" or "模式B 对音频(变速)",
@@ -737,7 +752,7 @@ local function draw_measure_lines_only(y0, h)
 end
 
 local function draw_timeline()
-  local y0 = TOP_BAR
+  local y0 = TIMELINE_Y
   gfx.set(0.10, 0.11, 0.13, 1)
   gfx.rect(PAD, y0, canvas_w(), TIMELINE_H, true)
 
@@ -785,7 +800,7 @@ local function draw_timeline()
 end
 
 local function draw_track_row()
-  local y0 = TOP_BAR + TIMELINE_H + TRACK_GAP
+  local y0 = TIMELINE_Y + TIMELINE_H + TRACK_GAP
   local h = math.max(40, H - y0 - 8)
   local tr = display_track()
 
@@ -827,26 +842,33 @@ end
 
 -- ---------------------------------------------------------------- loop
 
--- 播放位置 + 编辑游标（编辑游标顶部带可拖把手）
+-- 播放位置 + 编辑游标
+-- 把手放在时间轴上方的独立条带里（HANDLE_Y..HANDLE_H），
+-- 与标尺完全不重叠，拖把手时不可能误触小节线。
 local function draw_cursors(y0, h)
-  -- 播放位置：青色，只显示
-  if (reaper.GetPlayState() & 1) ~= 0 then
-    local px = t2x(reaper.GetPlayPosition())
-    if px >= PAD and px <= W - PAD then
-      gfx.set(0.30, 1.0, 0.90, 0.9)
-      gfx.line(px, y0, px, y0 + h)
-    end
+  -- 播放位置：青色，实时跟随
+  local playing = (reaper.GetPlayState() & 1) ~= 0
+  local px = t2x(reaper.GetPlayPosition())
+  if px >= PAD and px <= W - PAD then
+    gfx.set(0.30, 1.0, 0.90, playing and 0.95 or 0.55)
+    gfx.line(px, y0, px, y0 + h)
+    -- 手柄条里的播放位置小方块（只读）
+    gfx.set(0.30, 1.0, 0.90, 0.9)
+    gfx.rect(px - 4, HANDLE_Y + HANDLE_H - 9, 9, 7, true)
   end
 
-  -- 编辑光标：黄色线 + 顶部把手（只有把手区能拖）
+  -- 编辑光标：黄色线 + 手柄条里的三角把手
   local x = t2x(reaper.GetCursorPosition())
   if x >= PAD and x <= W - PAD then
     gfx.set(1.0, 0.95, 0.30, 0.95)
     gfx.line(x, y0, x, y0 + h)
+
     gfx.set(1.0, 0.95, 0.30, 1)
-    gfx.line(x - 7, y0, x, y0 + 11)
-    gfx.line(x + 7, y0, x, y0 + 11)
-    gfx.line(x - 7, y0, x + 7, y0)
+    local ty0 = HANDLE_Y + 3
+    local ty1 = HANDLE_Y + HANDLE_H - 3
+    gfx.line(x - 7, ty0, x, ty1)
+    gfx.line(x + 7, ty0, x, ty1)
+    gfx.line(x - 7, ty0, x + 7, ty0)
   end
   return x
 end
@@ -870,38 +892,55 @@ local function main()
   if nw and nw > 100 then W = nw end
   if nh and nh > 80 then H = nh end
 
-  local char = gfx.getchar()
-  if char == -1 or char == 27 then
-    if drag then
-      end_drag(false)
-    else
-      gfx.quit()
-      return
-    end
-  end
-  if char == 100 or char == 68 then
-    local d = gfx.dock()
-    gfx.dock((d and d > 0) and 0 or 1)
-  end
-  if char == 116 or char == 84 then
-    local cnt = reaper.CountTracks(proj)
-    if cnt > 0 then
-      forced_track = ((forced_track or 0) % cnt) + 1
+  -- 一帧内可能积压多个按键，循环取干净，避免空格被吞掉
+  local quit = false
+  while true do
+    local ch = gfx.getchar()
+    if ch == 0 then break end
+    if ch == -1 then quit = true break end
+
+    if ch == 27 then                      -- ESC：取消拖动 / 关窗
+      if drag then end_drag(false) else quit = true end
+      break
+    elseif ch == 32 then                  -- 空格：播放 / 停止
+      reaper.Main_OnCommand(40044, 0)
+    elseif ch == 100 or ch == 68 then     -- D：停靠
+      local d = gfx.dock()
+      gfx.dock((d and d > 0) and 0 or 1)
+    elseif ch == 116 or ch == 84 then     -- T：换轨
+      local cnt = reaper.CountTracks(proj)
+      if cnt > 0 then
+        forced_track = ((forced_track or 0) % cnt) + 1
+        midi_cache = {}
+      end
+    elseif ch == 109 or ch == 77 then     -- M：模式
+      mode = (mode == "note") and "audio" or "note"
       midi_cache = {}
+    elseif ch == 102 or ch == 70 then     -- F：自动跟随
+      follow_play = not follow_play
     end
   end
-  if char == 109 or char == 77 then -- M：切换 对音符 / 对音频
-    mode = (mode == "note") and "audio" or "note"
-    midi_cache = {}
-  end
-  if char == 32 then -- 空格：播放 / 停止
-    reaper.Main_OnCommand(40044, 0)
+
+  if quit then
+    if drag then end_drag(false) end
+    gfx.quit()
+    return
   end
 
   local mx, my = gfx.mouse_x, gfx.mouse_y
   local cap = gfx.mouse_cap
-  local y0 = TOP_BAR
+  local y0 = TIMELINE_Y
   local in_canvas = (my >= y0 and my <= y0 + TIMELINE_H)
+
+  -- 播放时自动滚动：播放头越过 85% 就把视图推过去（平滑，不跳）
+  if follow_play and (reaper.GetPlayState() & 1) ~= 0 and not drag and not pan then
+    local pp = reaper.GetPlayPosition()
+    local frac = (pp - view_t0) / view_span
+    if frac > 0.85 or frac < 0.0 then
+      local target_t0 = pp - view_span * 0.25
+      view_t0 = view_t0 + (target_t0 - view_t0) * 0.15
+    end
+  end
 
   local wheel = gfx.mouse_wheel
   if wheel and wheel ~= 0 then
@@ -940,9 +979,10 @@ local function main()
       reaper.SetEditCurPos(tgt, false, false)
     else
       local cx = t2x(reaper.GetCursorPosition())
-      if my >= TOP_BAR and my <= TOP_BAR + 14 and math.abs(mx - cx) <= 9 then
+      -- 把手只在上方独立条带里命中，绝不与小节线重叠
+      if my >= HANDLE_Y and my <= HANDLE_Y + HANDLE_H and math.abs(mx - cx) <= 10 then
         cursor_drag = true
-      elseif in_canvas then
+      elseif my >= TIMELINE_Y then
         local m = find_line_at(mx)
         if m then begin_drag(m) end
       end
@@ -955,7 +995,7 @@ local function main()
   draw_topbar()
   draw_timeline()
   draw_track_row()
-  draw_cursors(TOP_BAR, H - TOP_BAR - 4)
+  draw_cursors(TIMELINE_Y, H - TIMELINE_Y - 4)
   gfx.update()
   reaper.defer(main)
 end
