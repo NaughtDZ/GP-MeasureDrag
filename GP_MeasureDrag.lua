@@ -1,5 +1,5 @@
 --[[
-  GP_MeasureDrag.lua  v0.5
+  GP_MeasureDrag.lua  v0.6
   拖动小节线，自动重算前一段 tempo（Guitar Pro 8 风格）
   面板显示：时间轴（小节/拍线）+ 项目标记/区域 + 当前轨道的 items 与 MIDI 音符
 
@@ -8,6 +8,9 @@
     滚轮             以鼠标为中心缩放
     中键 / 右键拖动  平移视图
     T                切换显示轨道（默认跟随 REAPER 选中轨道）
+    M                对音符 / 对音频模式
+    F                播放时自动跟随开关
+    空格             播放 / 停止
     D                停靠 / 取消停靠到 REAPER docker
     ESC              取消当前拖动；没在拖动时关闭窗口
 ]]
@@ -40,6 +43,7 @@ local W, H      = gfx.w or 980, gfx.h or 240
 local view_span = 16.0
 local view_t0   = reaper.GetCursorPosition() - view_span / 2
 local drag      = nil
+local hover_m   = nil
 local pan       = nil
 local cursor_drag = false
 local follow_play = true   -- 播放时自动滚动（F 键切换）
@@ -50,6 +54,7 @@ local diag      = ""
 --   "note"  = 对音符：音符秒位置钉死，拖小节线只动网格（给"扒带 MIDI 不带拍速"用）
 --   "audio" = 对音频：音符跟着 BPM 变速，拖小节线把它们拉伸去对音频（GP8 逻辑）
 local mode      = "note"
+local pinned    = false
 
 -- ---------------------------------------------------------------- helpers
 
@@ -182,28 +187,76 @@ end
 -- ---------------------------------------------------------------- MIDI cache
 
 local midi_cache = {}
+local tempo_generation = 0
+local last_tempo_sig = nil
+local last_tempo_check = 0.0
+
+local function tempo_signature()
+  local n = reaper.CountTempoTimeSigMarkers(proj)
+  local out = { tostring(n) }
+  for i = 0, n - 1 do
+    local ret, pos, _, _, bpm, num, den = reaper.GetTempoTimeSigMarker(proj, i)
+    if ret then
+      out[#out + 1] = string.format("%.9f:%.6f:%d:%d", pos, bpm, num, den)
+    end
+  end
+  return table.concat(out, "|")
+end
+
+-- 外部在主窗口改 tempo 时，也要让缓存里的“秒位置”失效。
+local function watch_tempo_map()
+  local now = reaper.time_precise()
+  if now - last_tempo_check < 0.20 then return end
+  last_tempo_check = now
+  local sig = tempo_signature()
+  if last_tempo_sig and sig ~= last_tempo_sig then
+    tempo_generation = tempo_generation + 1
+  end
+  last_tempo_sig = sig
+end
+
+local function take_note_hash(take)
+  if not reaper.MIDI_GetTrackHash then return nil end
+  local item = reaper.GetMediaItemTake_Item(take)
+  local tr = item and reaper.GetMediaItem_Track(item)
+  if not tr then return nil end
+  local ok, a, b = pcall(reaper.MIDI_GetTrackHash, tr, true)
+  if ok then
+    if type(a) == "string" then return a end
+    if type(b) == "string" then return b end
+  end
+  return nil
+end
 
 local function get_midi_notes(take)
   local key = tostring(take)
+  local hash = take_note_hash(take)
+  -- note 模式 pin 后音符秒位置固定；audio 模式或未 pin 时必须跟随 tempo 版本。
+  local version = ((mode == "audio") or not pinned) and tempo_generation or 0
   local c = midi_cache[key]
-  if c then return c end
+  if c and hash and c.hash == hash and c.version == version then
+    return c.notes
+  end
 
   local notes = {}
-  local r1, notecnt = reaper.MIDI_CountEvts(take)
+  local _, notecnt = reaper.MIDI_CountEvts(take)
   if notecnt and notecnt > 0 then
     for i = 0, notecnt - 1 do
-      local ok, sel, muted, sp, ep, chan, pitch, vel = reaper.MIDI_GetNote(take, i)
+      local ok, _, _, sp, ep, _, pitch, vel = reaper.MIDI_GetNote(take, i)
       if ok then
-        -- 正确 API 是 MIDI_GetProjTimeFromPPQPos（返回工程绝对时间，不是相对 item）
-        local ok1, t1 = pcall(reaper.MIDI_GetProjTimeFromPPQPos, take, sp)
-        local ok2, t2 = pcall(reaper.MIDI_GetProjTimeFromPPQPos, take, ep)
-        if ok1 and ok2 and type(t1) == "number" and type(t2) == "number" then
+        -- 返回的是工程绝对时间，不需要再手动加 item offset。
+        local t1 = reaper.MIDI_GetProjTimeFromPPQPos(take, sp)
+        local t2 = reaper.MIDI_GetProjTimeFromPPQPos(take, ep)
+        if type(t1) == "number" and type(t2) == "number" then
           notes[#notes + 1] = { t1 = t1, t2 = t2, pitch = pitch, vel = vel }
         end
       end
     end
   end
-  midi_cache[key] = notes
+
+  if hash then
+    midi_cache[key] = { notes = notes, hash = hash, version = version }
+  end
   return notes
 end
 
@@ -218,10 +271,15 @@ local function snap_to_notes(t)
     local take = reaper.GetActiveTake(it)
     if take and reaper.TakeIsMIDI(take) then
       for _, nt in ipairs(get_midi_notes(take)) do
-        local d1 = math.abs(nt.t1 - t)
-        if d1 <= bestd then best, bestd = nt.t1, d1 end
-        local d2 = math.abs(nt.t2 - t)
-        if d2 <= bestd then best, bestd = nt.t2, d2 end
+        -- 只把屏幕上看得见的头/尾作为候选，避免吸到视口外。
+        if nt.t1 >= view_t0 and nt.t1 <= view_t0 + view_span then
+          local d1 = math.abs(nt.t1 - t)
+          if d1 <= bestd then best, bestd = nt.t1, d1 end
+        end
+        if nt.t2 >= view_t0 and nt.t2 <= view_t0 + view_span then
+          local d2 = math.abs(nt.t2 - t)
+          if d2 <= bestd then best, bestd = nt.t2, d2 end
+        end
       end
     end
   end
@@ -232,7 +290,7 @@ end
 
 -- 说明：PROJECT_TIMEBASE 在 ReaScript 里是只读的，改不了项目时间基准。
 -- 所以采用"快照 + 回写"：拖动期间把 marker / item 的秒位置钉住。
-local pinned = false
+-- pinned 在 pin_to_time() 第一次成功后置为 true
 local pin_note = ""
 local pins = nil
 
@@ -310,9 +368,15 @@ local function restore_pins()
     -- 对音符模式：所有 item 都钉住
     -- 对音频模式：只钉非 MIDI item，让 MIDI 跟着 BPM 伸缩
     if mode == "note" or not e.is_midi then
-      pcall(reaper.SetMediaItemInfo_Value, e.item, "D_POSITION", e.pos)
+      local cp = reaper.GetMediaItemInfo_Value(e.item, "D_POSITION")
+      if math.abs(cp - e.pos) > 1e-8 then
+        pcall(reaper.SetMediaItemInfo_Value, e.item, "D_POSITION", e.pos)
+      end
       if e.len then
-        pcall(reaper.SetMediaItemInfo_Value, e.item, "D_LENGTH", e.len)
+        local cl = reaper.GetMediaItemInfo_Value(e.item, "D_LENGTH")
+        if math.abs(cl - e.len) > 1e-8 then
+          pcall(reaper.SetMediaItemInfo_Value, e.item, "D_LENGTH", e.len)
+        end
       end
     end
   end
@@ -380,10 +444,6 @@ end
 --   anchor 的 BPM 让后锚点回到它原来的时间
 -- 没有后锚点时，anchor 保持原来的 BPM，后面自然延伸。
 local function begin_drag(m)
-  pin_to_time()
-  snapshot_pins()
-  if mode == "note" then snapshot_notes() end
-
   local T_old = measure_start(m)
   if not T_old then return end
 
@@ -420,17 +480,48 @@ local function begin_drag(m)
 
   local qn_m    = reaper.TimeMap2_timeToQN(proj, T_old)
   local qn_prev = reaper.TimeMap2_timeToQN(proj, m_time)
+  if not qn_m or not qn_prev or qn_m - qn_prev <= 1e-6 then
+    status = "这个小节起点没有可调整的前段"
+    return
+  end
 
+  -- Undo 必须包住 pin_to_time()：它会实际修改 item/take 属性。
   reaper.Undo_BeginBlock()
+  pin_to_time()
+  snapshot_pins()
+  if mode == "note" then snapshot_notes() end
+
+  -- 没有前锚点时，先在工程起点建立一个基准 marker，并记住它的索引。
+  -- 旧实现每帧用 ptidx=-1 在 0 秒插入，可能产生重复 marker。
+  local prev_idx
+  if prev then
+    prev_idx = prev.idx
+  else
+    reaper.SetTempoTimeSigMarker(proj, -1, 0.0, -1, -1,
+      bpm_m, num, den, false)
+    local base = marker_at(0.0)
+    prev_idx = base and base.idx or nil
+  end
 
   -- 旧 marker 交给 anchor 重建，避免同一位置出现两个标记
   if here then reaper.DeleteTempoTimeSigMarker(proj, here.idx) end
   reaper.SetTempoTimeSigMarker(proj, -1, T_old, -1, -1, bpm_m, num, den, false)
+  local anchor = marker_at(T_old)
+
+  if not prev_idx or not anchor then
+    reaper.Undo_EndBlock("GP: 取消拖动", -1)
+    reaper.Undo_DoUndo2(proj)
+    pins, note_pins = nil, nil
+    status = "无法创建拖动所需的速度标记"
+    return
+  end
 
   drag = {
     m = m, T_old = T_old, m_time = m_time, bpm_m = bpm_m,
     num = num, den = den,
     qn_m = qn_m, qn_prev = qn_prev,
+    prev_idx = prev_idx,
+    anchor_idx = anchor.idx,
     next_t  = nextm and nextm.pos or nil,
     next_qn = nextm and reaper.TimeMap2_timeToQN(proj, nextm.pos) or nil,
     anchor_pos = T_old,
@@ -449,6 +540,7 @@ end
 local function apply_drag(target)
   if not drag then return end
   local d = drag
+  if math.abs(target - d.target) < 1e-9 then return end
 
   -- 必须落在两个锚点之间
   if target <= d.m_time + 0.0005 then return end
@@ -461,36 +553,25 @@ local function apply_drag(target)
   local new_bpm = qn_dist * 60.0 / (target - d.m_time)
   if new_bpm <= 0.1 or new_bpm > 1000 then return end
 
-  local prev = marker_before(d.T_old, d.anchor_pos)
-  if prev then
-    reaper.SetTempoTimeSigMarker(proj, prev.idx, prev.pos, -1, -1,
-      new_bpm, prev.num, prev.den, false)
-  else
-    reaper.SetTempoTimeSigMarker(proj, -1, 0, -1, -1,
-      new_bpm, d.num, d.den, false)
-  end
-
-  -- 2) anchor：移到 target，并让后锚点回到它原来的时间
+  -- 先算出 anchor BPM；越界就拒绝本次移动，不能用钳位值让后锚点漂移。
   local anchor_bpm = d.bpm_m
   if d.next_t and d.next_qn and (d.next_t - target) > 1e-6 then
     local qn_gap = d.next_qn - d.qn_m
     if qn_gap > 1e-6 then
       anchor_bpm = qn_gap * 60.0 / (d.next_t - target)
-      if anchor_bpm < 0.1   then anchor_bpm = 0.1   end
-      if anchor_bpm > 1000  then anchor_bpm = 1000  end
+      if anchor_bpm <= 0.1 or anchor_bpm > 1000 then return end
     end
   end
 
-  local anchor = marker_at(d.anchor_pos)
-  if anchor then
-    reaper.SetTempoTimeSigMarker(proj, anchor.idx, target, -1, -1,
-      anchor_bpm, d.num, d.den, false)
-  else
-    reaper.SetTempoTimeSigMarker(proj, -1, target, -1, -1,
-      anchor_bpm, d.num, d.den, false)
-  end
+  reaper.PreventUIRefresh(1)
+  reaper.SetTempoTimeSigMarker(proj, d.prev_idx, d.m_time, -1, -1,
+    new_bpm, d.num, d.den, false)
+  reaper.SetTempoTimeSigMarker(proj, d.anchor_idx, target, -1, -1,
+    anchor_bpm, d.num, d.den, false)
+  reaper.PreventUIRefresh(-1)
   d.anchor_pos = target
   d.target = target
+  tempo_generation = tempo_generation + 1
 
   status = string.format("第 %d 小节 → %.3fs   前段 %.3f BPM   后段 %.3f BPM",
     d.m, target, new_bpm, anchor_bpm)
@@ -513,7 +594,8 @@ local function end_drag(commit)
   drag = nil
   pins = nil
   note_pins = nil
-  status = "左键拖小节线  |  滚轮缩放  |  中键/右键平移  |  T 换轨  |  D 停靠  |  ESC 关闭"
+  midi_cache = {}
+  status = "左键拖小节线 | 滚轮缩放 | 中键/右键平移 | 空格播放 | T 换轨 | M 模式 | F 跟随 | D 停靠 | ESC 关闭"
   reaper.UpdateTimeline()
 end
 
@@ -526,6 +608,12 @@ local function draw_topbar()
 
   gfx.set(0.16, 0.16, 0.19, 1)
   gfx.rect(0, STATUS_Y, W, TOP_BAR, true)
+
+  -- 模式色条放在底色之后绘制，避免被覆盖。
+  if mode == "note" then gfx.set(1.0, 0.62, 0.20, 1)
+  else gfx.set(0.30, 1.0, 0.90, 1) end
+  gfx.rect(0, STATUS_Y, 4, TOP_BAR, true)
+
   gfx.set(0.85, 0.88, 0.95, 1)
   gfx.setfont(1, "Arial", 15)
   gfx.x, gfx.y = PAD, STATUS_Y + 5
@@ -533,6 +621,11 @@ local function draw_topbar()
     reaper.Master_GetTempo(),
     (mode == "note") and "模式A 对音符(钉住)" or "模式B 对音频(变速)",
     status, diag))
+
+  gfx.setfont(3, "Arial", 14)
+  gfx.set(follow_play and 0.45 or 0.65, 0.75, 0.85, 0.9)
+  gfx.x, gfx.y = math.max(PAD, W - PAD - 72), STATUS_Y + 7
+  gfx.drawstr(follow_play and "F 跟随" or "F 手动")
 end
 
 local function draw_markers(y0, h)
@@ -612,15 +705,18 @@ local function draw_midi_notes(notes, y0, h)
   end
 end
 
--- 音频波形：批量采样后按像素列聚合 min/max
--- 音频波形：按 "take + 视图" 缓存，只在视图/轨道变化时重新采样
-local wave_cache = { key = "", data = {}, x_start = 0 }
+-- 音频波形：按 take + item + 视图缓存。保留多个条目，多个 item 不再互相覆盖。
+local wave_cache = {}
+local wave_cache_count = 0
+local WAVE_CACHE_MAX = 12
 
 local function draw_audio_wave(take, item_pos, item_len, y0, h)
-  local key = string.format("%s|%.4f|%.4f|%d|%d|%d",
-    tostring(take), view_t0, view_span, W, math.floor(y0), math.floor(h))
+  local key = string.format("%s|%.6f|%.6f|%.4f|%.4f|%d|%d|%d",
+    tostring(take), item_pos, item_len, view_t0, view_span,
+    W, math.floor(y0), math.floor(h))
+  local entry = wave_cache[key]
 
-  if wave_cache.key ~= key then
+  if not entry then
     local t_start = math.max(item_pos, view_t0)
     local t_end = math.min(item_pos + item_len, view_t0 + view_span)
     local dur = t_end - t_start
@@ -631,7 +727,7 @@ local function draw_audio_wave(take, item_pos, item_len, y0, h)
       local x_end = t2x(t_end)
       local px_w = math.max(1, math.floor(x_end - x_start))
 
-      -- 注意：GetAudioAccessorSamples 的 samplerate 必须是整数
+      -- GetAudioAccessorSamples 的 samplerate / numsamples 必须是整数。
       local out_rate = math.floor(math.max(50, math.min(2000, px_w * 2 / dur)))
       local n = math.max(2, math.floor(dur * out_rate))
 
@@ -641,7 +737,7 @@ local function draw_audio_wave(take, item_pos, item_len, y0, h)
         local ok = reaper.GetAudioAccessorSamples(accessor, out_rate, 1, t_start, n, buf)
         reaper.DestroyAudioAccessor(accessor)
 
-        if ok then
+        if ok and ok > 0 then
           local cols = math.min(px_w, n)
           for c = 0, cols - 1 do
             local i0 = math.floor(c / cols * n)
@@ -658,14 +754,20 @@ local function draw_audio_wave(take, item_pos, item_len, y0, h)
       end
     end
 
-    wave_cache = { key = key, data = data, x_start = x_start }
+    -- 简单有界缓存：避免长时间平移/缩放后无限增长。
+    if wave_cache_count >= WAVE_CACHE_MAX then
+      wave_cache, wave_cache_count = {}, 0
+    end
+    entry = { data = data, x_start = x_start }
+    wave_cache[key] = entry
+    wave_cache_count = wave_cache_count + 1
   end
 
   local midy = y0 + h / 2
   local half = h / 2 - 2
   gfx.set(0.45, 0.72, 0.95, 0.9)
-  for c, v in ipairs(wave_cache.data) do
-    local x = wave_cache.x_start + c - 1
+  for c, v in ipairs(entry.data) do
+    local x = entry.x_start + c - 1
     if x >= PAD and x <= W - PAD then
       gfx.line(x, midy - v[2] * half, x, midy - v[1] * half)
     end
@@ -747,12 +849,14 @@ end
 local function draw_measure_lines_only(y0, h)
   local m0 = math.max(1, measure_at(view_t0) - 1)
   local m1 = measure_at(view_t0 + view_span) + 2
-  gfx.set(0.35, 0.62, 0.95, 0.9)
   for m = m0, m1 do
     local t = measure_start(m)
     if t and t > view_t0 - view_span and t < view_t0 + view_span * 2 then
       local x = t2x(t)
       if x >= PAD and x <= W - PAD then
+        if drag and m == drag.m then gfx.set(1.0, 0.62, 0.20, 0.95)
+        elseif hover_m == m then gfx.set(0.58, 0.80, 1.0, 0.95)
+        else gfx.set(0.35, 0.62, 0.95, 0.9) end
         gfx.line(x, y0, x, y0 + h)
       end
     end
@@ -777,7 +881,9 @@ local function draw_timeline()
     if t and t > view_t0 - view_span and t < view_t0 + view_span * 2 then
       local x = t2x(t)
       local hot = drag and (m == drag.m)
-      if hot then gfx.set(1, 0.55, 0.15, 1) else gfx.set(0.35, 0.62, 0.95, 1) end
+      if hot then gfx.set(1, 0.55, 0.15, 1)
+      elseif hover_m == m then gfx.set(0.62, 0.84, 1.0, 1)
+      else gfx.set(0.35, 0.62, 0.95, 1) end
       gfx.line(x, y0, x, y0 + TIMELINE_H)
 
       gfx.setfont(2, "Arial", 18)
@@ -899,6 +1005,7 @@ local function main()
   local nw, nh = gfx.w, gfx.h
   if nw and nw > 100 then W = nw end
   if nh and nh > 80 then H = nh end
+  watch_tempo_map()
 
   -- 一帧内可能积压多个按键，循环取干净，避免空格被吞掉
   local quit = false
@@ -939,6 +1046,8 @@ local function main()
   local cap = gfx.mouse_cap
   local y0 = TIMELINE_Y
   local in_canvas = (my >= y0 and my <= y0 + TIMELINE_H)
+  hover_m = nil
+  if not drag and my >= TIMELINE_Y then hover_m = find_line_at(mx) end
 
   -- 播放时自动滚动：播放头越过 85% 就把视图推过去（平滑，不跳）
   if follow_play and (reaper.GetPlayState() & 1) ~= 0 and not drag and not pan then
@@ -993,6 +1102,10 @@ local function main()
       elseif my >= TIMELINE_Y then
         local m = find_line_at(mx)
         if m then begin_drag(m) end
+        if not m and in_canvas then
+          -- 与 REAPER 标尺一致：空白处点击直接定位编辑光标。
+          reaper.SetEditCurPos(snap_time(x2t(mx)), true, false)
+        end
       end
     end
   else

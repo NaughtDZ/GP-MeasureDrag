@@ -79,10 +79,13 @@ REAPER 菜单 → `Actions` → `Show action list...`
 | 操作 | 作用 |
 |---|---|
 | **左键拖动小节线** | 改那一段的 BPM，让小节线落在鼠标处 |
+| **左键点击时间轴空白处** | 定位编辑光标 |
 | **滚轮** | 以鼠标为中心缩放时间轴 |
 | **中键 / 右键拖动** | 平移视图 |
+| **空格** | 播放 / 停止 |
 | **`T`** | 循环切换显示轨道 |
 | **`M`** | 切换模式 A（对音符）/ 模式 B（对音频） |
+| **`F`** | 播放时自动跟随开关 |
 | **`D`** | 停靠 / 取消停靠到 docker |
 | **`ESC`** | 取消当前拖动；没在拖动时关闭窗口 |
 
@@ -140,9 +143,10 @@ MIDI 音符头/尾  >  marker  >  REAPER 网格
 
 - 循环用 `reaper.defer()`，纯 `gfx` 绘制，零依赖
 - 时间换算：`TimeMap2_beatsToTime` / `TimeMap2_timeToBeats` / `TimeMap2_QNToTime`
-- 改拍速：`SetTempoTimeSigMarker`，在目标点插一个“原速锚点”保证之后速度不变
+- 改拍速：`SetTempoTimeSigMarker`。拖拽点前后的 tempo marker 是硬锚点，分别重算前段和拖拽点后段的 BPM，保证两个锚点的秒位置不动
 - 音符钉住：记录每个音符的工程秒位置，改完 tempo 用 `MIDI_GetPPQPosFromProjTime` 反算 PPQ 写回
 - marker / item 固定：拖动前快照秒位置，每帧回写
+- MIDI 缓存同时按音符 hash 与 tempo 版本失效；音频波形按 take + item + 视图做多条目缓存
 
 ---
 
