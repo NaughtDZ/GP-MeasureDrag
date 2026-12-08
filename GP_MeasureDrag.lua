@@ -374,6 +374,11 @@ end
 
 -- ---------------------------------------------------------------- drag
 
+-- 拖动语义：前后 tempo 标记是硬锚点，位置绝不变动。
+-- 拖第 m 小节线时，只有「前锚点到后锚点」这一段内部的节奏被重新分配：
+--   前段 BPM 让第 m 小节线落到 target
+--   anchor 的 BPM 让后锚点回到它原来的时间
+-- 没有后锚点时，anchor 保持原来的 BPM，后面自然延伸。
 local function begin_drag(m)
   pin_to_time()
   snapshot_pins()
@@ -382,70 +387,78 @@ local function begin_drag(m)
   local T_old = measure_start(m)
   if not T_old then return end
 
-  local prev = marker_before(T_old)
-  local m_time, bpm_m, num, den
+  -- 前锚点：严格位于 T_old 之前的最后一个 tempo marker
+  local prev = marker_before(T_old, T_old)
 
-  if prev then
-    m_time, bpm_m = prev.pos, prev.bpm
-    num, den = prev.num, prev.den
-    if num <= 0 or den <= 0 then num, den = timesig_at(m_time) end
-  else
-    m_time, bpm_m = 0.0, reaper.Master_GetTempo()
-    num, den = timesig_at(0)
-  end
-
-  local qn_old = reaper.TimeMap2_timeToQN(proj, T_old)
-  local qn_m   = reaper.TimeMap2_timeToQN(proj, m_time)
-  local P      = qn_old - qn_m
-  local is_marker = (P <= 1e-6)
-
-  -- 记录被拖小节之后所有 tempo marker 的拍位（QN），
-  -- 拖动时按拍位重新定位，避免中间小节被挤压
-  local after = {}
+  -- 后锚点：严格位于 T_old 之后的第一个 tempo marker
+  local nextm = nil
   for _, tm in ipairs(tempo_markers()) do
     if tm.pos > T_old + 1e-6 then
-      after[#after + 1] = {
-        qn = reaper.TimeMap2_timeToQN(proj, tm.pos),
-        bpm = tm.bpm, num = tm.num, den = tm.den,
-      }
+      if not nextm or tm.pos < nextm.pos then nextm = tm end
     end
   end
 
-  reaper.Undo_BeginBlock()
-  if not is_marker then
-    reaper.SetTempoTimeSigMarker(proj, -1, T_old, -1, -1, bpm_m, num, den, false)
+  -- T_old 处可能已经有一个 marker（拖动小节本身就是 tempo 标记）
+  local here = marker_at(T_old)
+
+  local m_time, num, den, bpm_m
+  if prev then
+    m_time = prev.pos
+    num, den = prev.num, prev.den
+    if num <= 0 or den <= 0 then num, den = timesig_at(m_time) end
+  else
+    m_time = 0.0
+    num, den = timesig_at(0)
   end
+  if here then
+    bpm_m = here.bpm
+  elseif prev then
+    bpm_m = prev.bpm
+  else
+    bpm_m = reaper.Master_GetTempo()
+  end
+
+  local qn_m    = reaper.TimeMap2_timeToQN(proj, T_old)
+  local qn_prev = reaper.TimeMap2_timeToQN(proj, m_time)
+
+  reaper.Undo_BeginBlock()
+
+  -- 旧 marker 交给 anchor 重建，避免同一位置出现两个标记
+  if here then reaper.DeleteTempoTimeSigMarker(proj, here.idx) end
+  reaper.SetTempoTimeSigMarker(proj, -1, T_old, -1, -1, bpm_m, num, den, false)
 
   drag = {
     m = m, T_old = T_old, m_time = m_time, bpm_m = bpm_m,
-    num = num, den = den, P = P, is_marker = is_marker,
-    anchor_pos = is_marker and nil or T_old,
+    num = num, den = den,
+    qn_m = qn_m, qn_prev = qn_prev,
+    next_t  = nextm and nextm.pos or nil,
+    next_qn = nextm and reaper.TimeMap2_timeToQN(proj, nextm.pos) or nil,
+    anchor_pos = T_old,
     target = T_old,
-    after = after,
   }
-  status = string.format("拖动第 %d 小节线   原速 %.3f", m, bpm_m)
+
+  if drag.next_t then
+    status = string.format("拖动第 %d 小节线   锚点 %.3fs → %.3fs",
+      m, m_time, drag.next_t)
+  else
+    status = string.format("拖动第 %d 小节线   原速 %.3f（无后锚点）", m, bpm_m)
+  end
   reaper.UpdateTimeline()
 end
 
 local function apply_drag(target)
   if not drag then return end
   local d = drag
+
+  -- 必须落在两个锚点之间
   if target <= d.m_time + 0.0005 then return end
+  if d.next_t and target >= d.next_t - 0.0005 then return end
 
-  if d.is_marker then
-    local mk = marker_at(d.T_old)
-    if mk then
-      reaper.SetTempoTimeSigMarker(proj, mk.idx, target, -1, -1,
-        mk.bpm, mk.num, mk.den, false)
-      d.T_old, d.target = target, target
-      status = string.format("第 %d 小节线（本身是 tempo 标记）→ %.3fs", d.m, target)
-      restore_pins()
-      reaper.UpdateTimeline()
-    end
-    return
-  end
+  local qn_dist = d.qn_m - d.qn_prev
+  if qn_dist <= 1e-6 then return end
 
-  local new_bpm = d.P * 60.0 / (target - d.m_time)
+  -- 1) 前一段：让第 m 小节线精确落到 target
+  local new_bpm = qn_dist * 60.0 / (target - d.m_time)
   if new_bpm <= 0.1 or new_bpm > 1000 then return end
 
   local prev = marker_before(d.T_old, d.anchor_pos)
@@ -457,35 +470,30 @@ local function apply_drag(target)
       new_bpm, d.num, d.den, false)
   end
 
-  local anchor = d.anchor_pos and marker_at(d.anchor_pos)
+  -- 2) anchor：移到 target，并让后锚点回到它原来的时间
+  local anchor_bpm = d.bpm_m
+  if d.next_t and d.next_qn and (d.next_t - target) > 1e-6 then
+    local qn_gap = d.next_qn - d.qn_m
+    if qn_gap > 1e-6 then
+      anchor_bpm = qn_gap * 60.0 / (d.next_t - target)
+      if anchor_bpm < 0.1   then anchor_bpm = 0.1   end
+      if anchor_bpm > 1000  then anchor_bpm = 1000  end
+    end
+  end
+
+  local anchor = marker_at(d.anchor_pos)
   if anchor then
     reaper.SetTempoTimeSigMarker(proj, anchor.idx, target, -1, -1,
-      d.bpm_m, d.num, d.den, false)
+      anchor_bpm, d.num, d.den, false)
   else
     reaper.SetTempoTimeSigMarker(proj, -1, target, -1, -1,
-      d.bpm_m, d.num, d.den, false)
+      anchor_bpm, d.num, d.den, false)
   end
   d.anchor_pos = target
   d.target = target
 
-  -- 把被拖小节之后的 tempo marker 按原拍位重新定位，避免中间小节挤压
-  if d.after and #d.after > 0 then
-    -- 先删掉 T_old 之后的 marker
-    for i = reaper.CountTempoTimeSigMarkers(proj) - 1, 0, -1 do
-      local ret, pos = reaper.GetTempoTimeSigMarker(proj, i)
-      if ret and pos > d.T_old + 1e-6 then
-        reaper.DeleteTempoTimeSigMarker(proj, i)
-      end
-    end
-    -- 再按原拍位（QN）从前往后重建
-    for _, tm in ipairs(d.after) do
-      local np = reaper.TimeMap2_QNToTime(proj, tm.qn)
-      reaper.SetTempoTimeSigMarker(proj, -1, np, -1, -1,
-        tm.bpm, tm.num, tm.den, false)
-    end
-  end
-
-  status = string.format("第 %d 小节 → %.3fs   前段 %.3f BPM", d.m, target, new_bpm)
+  status = string.format("第 %d 小节 → %.3fs   前段 %.3f BPM   后段 %.3f BPM",
+    d.m, target, new_bpm, anchor_bpm)
   restore_pins()
   reaper.UpdateTimeline()
 end
