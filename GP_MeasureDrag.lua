@@ -249,6 +249,10 @@ local function get_midi_notes(take)
         local t2 = reaper.MIDI_GetProjTimeFromPPQPos(take, ep)
         if type(t1) == "number" and type(t2) == "number" then
           notes[#notes + 1] = { t1 = t1, t2 = t2, pitch = pitch, vel = vel }
+          notes.min_t = math.min(notes.min_t or t1, t1)
+          notes.max_t = math.max(notes.max_t or t2, t2)
+          notes.pmin = math.min(notes.pmin or pitch, pitch)
+          notes.pmax = math.max(notes.pmax or pitch, pitch)
         end
       end
     end
@@ -678,12 +682,8 @@ end
 local function draw_midi_notes(notes, y0, h)
   if #notes == 0 then return end
 
-  local pmin, pmax = 127, 0
-  for _, nt in ipairs(notes) do
-    if nt.pitch < pmin then pmin = nt.pitch end
-    if nt.pitch > pmax then pmax = nt.pitch end
-  end
-  if pmax < pmin then pmin, pmax = 0, 127 end
+  local pmin = notes.pmin or 0
+  local pmax = notes.pmax or 127
   local span = math.max(1, pmax - pmin)
 
   local t1v = view_t0
@@ -781,34 +781,54 @@ local function draw_items(track, y0, h)
     local item = reaper.GetTrackMediaItem(track, i)
     local pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
     local len = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-    local x1, x2 = t2x(pos), t2x(pos + len)
-    if x2 > PAD and x1 < W - PAD then
-      local cx1 = clamp(x1, PAD, W - PAD)
-      local cx2 = clamp(x2, PAD, W - PAD)
-      local iw = math.max(1, cx2 - cx1)
+    local take = reaper.GetActiveTake(item)
+    local is_midi = take and reaper.TakeIsMIDI(take)
+    local notes = is_midi and get_midi_notes(take) or nil
 
-      gfx.set(0.16, 0.24, 0.36, 1)
-      gfx.rect(cx1, y0, iw, h, true)
-      gfx.set(0.35, 0.55, 0.80, 1)
-      gfx.rect(cx1, y0, iw, h, false)
+    -- MIDI 数据可能超出 item 的 D_LENGTH。内容边界必须取 item 与音符的并集，
+    -- 否则音符会画出 item 背景，而放大后 item 离屏又会把音符一起隐藏。
+    local content_pos, content_end = pos, pos + len
+    if notes and #notes > 0 then
+      content_pos = math.min(content_pos, notes.min_t)
+      content_end = math.max(content_end, notes.max_t)
+    end
 
-      local take = reaper.GetActiveTake(item)
+    local cx1 = clamp(t2x(content_pos), PAD, W - PAD)
+    local cx2 = clamp(t2x(content_end), PAD, W - PAD)
+    if cx2 > PAD and cx1 < W - PAD and cx2 > cx1 then
+      local ix1 = clamp(t2x(pos), PAD, W - PAD)
+      local ix2 = clamp(t2x(pos + len), PAD, W - PAD)
+      local item_visible = ix2 > ix1
+
+      -- 底色按内容并集连续绘制；真实 item 范围只保留描边，
+      -- 不再出现“背景已经结束、音符还继续”的突兀色块。
+      gfx.set(0.14, 0.21, 0.32, 1)
+      gfx.rect(cx1, y0, math.max(1, cx2 - cx1), h, true)
+      if item_visible then
+        gfx.set(0.35, 0.55, 0.80, 1)
+        gfx.rect(ix1, y0, math.max(1, ix2 - ix1), h, false)
+      end
+
       if take then
-        if reaper.TakeIsMIDI(take) then
-          draw_midi_notes(get_midi_notes(take), y0 + 14, math.max(10, h - 16))
+        if is_midi then
+          draw_midi_notes(notes, y0 + 14, math.max(10, h - 16))
         else
           draw_audio_wave(take, pos, len, y0 + 14, math.max(10, h - 16))
         end
-        local _, nm = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
-        if nm == "" then
-          local src = reaper.GetMediaItemTake_Source(take)
-          if src then nm = reaper.GetMediaSourceFileName(src, "") end
-        end
-        if nm and nm ~= "" then
-          gfx.setfont(3, "Arial", 16)
-          gfx.set(0.85, 0.90, 1, 1)
-          gfx.x, gfx.y = cx1 + 4, y0 + 2
-          gfx.drawstr(nm)
+
+        -- 只有真实 item 在视口内时才显示它的名字。
+        if item_visible then
+          local _, nm = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
+          if nm == "" then
+            local src = reaper.GetMediaItemTake_Source(take)
+            if src then nm = reaper.GetMediaSourceFileName(src, "") end
+          end
+          if nm and nm ~= "" then
+            gfx.setfont(3, "Arial", 16)
+            gfx.set(0.85, 0.90, 1, 1)
+            gfx.x, gfx.y = ix1 + 4, y0 + 2
+            gfx.drawstr(nm)
+          end
         end
       end
     end
